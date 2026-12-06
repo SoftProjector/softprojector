@@ -20,6 +20,7 @@
 #include <QApplication>
 #include <QMessageBox>
 #include <QtSql>
+#include <QStyle>
 #include <QStyleFactory>
 #include <QStandardPaths>
 #include "../headers/softprojector.hpp"
@@ -218,6 +219,15 @@ int main(int argc, char *argv[])
 
         qApp->setPalette(darkPalette);
         qApp->setStyleSheet(custom);
+    }
+    else if (qApp->style()->objectName().compare("windows11", Qt::CaseInsensitive) == 0)
+    {
+        // Qt 6's Windows 11 style marks the selected row with only a faint gray
+        // fill and a thin accent bar, which is hard to see on the control
+        // screen. Restore a clearly visible selection like the old style had.
+        qApp->setStyleSheet(
+            "QAbstractItemView::item:selected:active { background-color: #C4E0FA; color: #000000; }"
+            "QAbstractItemView::item:selected:!active { background-color: #D6D6D6; color: #000000; }");
     }
 #endif
 
