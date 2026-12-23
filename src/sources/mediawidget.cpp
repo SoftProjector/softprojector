@@ -302,7 +302,10 @@ void MediaWidget::insertFiles(QStringList &files)
         QFileInfo f(file);
         mediaFileNames.append(f.fileName());
         mediaFilePaths.append(QUrl::fromLocalFile(file));
-        sq.exec(QString("INSERT INTO Media (long_Path, short_path) VALUES('%1', '%2')").arg(file).arg(f.fileName()));
+        sq.prepare("INSERT INTO Media (long_Path, short_path) VALUES(?,?)");
+        sq.addBindValue(file);
+        sq.addBindValue(f.fileName());
+        sq.exec();
         ui->listWidgetMediaFiles->addItem(f.fileName());
     }
 }
@@ -352,7 +355,9 @@ void MediaWidget::removeFromLibrary()
     if(cm>=0)
     {
         QSqlQuery sq;
-        sq.exec("DELETE FROM Media WHERE short_path = '" +mediaFileNames.at(cm)+ "'");
+        sq.prepare("DELETE FROM Media WHERE short_path = ?");
+        sq.addBindValue(mediaFileNames.at(cm));
+        sq.exec();
         mediaFilePaths.removeAt(cm);
         mediaFileNames.removeAt(cm);
 

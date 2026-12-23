@@ -2345,8 +2345,11 @@ void SoftProjector::saveScheduleNew(QSqlQuery &q)
     for(int i(0);i < schedule.count();++i)
     {
         Schedule sc =  schedule.at(i);
-        q.exec(QString("INSERT INTO schedule (stype,name,sorder) VALUES('%1','%2',%3)")
-               .arg(sc.stype).arg(sc.name).arg(i+1));
+        q.prepare("INSERT INTO schedule (stype,name,sorder) VALUES(?,?,?)");
+        q.addBindValue(sc.stype);
+        q.addBindValue(sc.name);
+        q.addBindValue(i+1);
+        q.exec();
         q.exec("SELECT seq FROM sqlite_sequence WHERE name = 'schedule'");
         q.first();
         sc.scid = q.value(0).toInt();
@@ -2473,8 +2476,11 @@ void SoftProjector::saveScheduleUpdate(QSqlQuery &q)
         Schedule sc =  schedule.at(i);
         if(sc.scid == -1)   // Save new schedule item that was not saved yet
         {
-            q.exec(QString("INSERT INTO schedule (stype,name,sorder) VALUES('%1','%2',%3)")
-                   .arg(sc.stype).arg(sc.name).arg(i+1));
+            q.prepare("INSERT INTO schedule (stype,name,sorder) VALUES(?,?,?)");
+            q.addBindValue(sc.stype);
+            q.addBindValue(sc.name);
+            q.addBindValue(i+1);
+            q.exec();
             q.exec("SELECT seq FROM sqlite_sequence WHERE name = 'schedule'");
             q.first();
             sc.scid = q.value(0).toInt();

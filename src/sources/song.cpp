@@ -775,7 +775,10 @@ QList<Song> SongDatabase::getSongs()
         song.useBackground = sq.value(19).toBool();
         song.backgroundName = sq.value(20).toString();
         song.background.loadFromData(sq.value(21).toByteArray());
-        song.songbook_name = sb_names.at(sb_ids.indexOf(song.songbook_id));
+        // A song may point to a songbook that does not exist, so leave its name empty
+        int sb_index = sb_ids.indexOf(song.songbook_id);
+        if(sb_index >= 0)
+            song.songbook_name = sb_names.at(sb_index);
 
         songs.append(song);
     }
@@ -831,7 +834,9 @@ void SongDatabase::deleteSong(int song_id)
 QString SongDatabase::getSongbookIdStringFromName(QString songbook_name)
 {
     QSqlQuery sq;
-    sq.exec("SELECT id FROM Songbooks WHERE name = '" + songbook_name +"'"); //ilya
+    sq.prepare("SELECT id FROM Songbooks WHERE name = ?");
+    sq.addBindValue(songbook_name);
+    sq.exec();
     sq.first();
     return sq.value(0).toString();
 }
