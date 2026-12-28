@@ -22,6 +22,7 @@ QT += core \
     gui \
     widgets \
     network \
+    httpserver \
     sql \
     qml \
     quick \
@@ -32,6 +33,8 @@ QT += core \
 TARGET = SoftProjector
 TEMPLATE = app
 CONFIG += x86 ppc x86_64 ppc64 # Compile a universal build
+
+macx: QMAKE_CXXFLAGS += -include arm_acle.h
 
 RES_DIR = $${PWD}/unknownsys_build
 win32: RES_DIR = $${PWD}/win32_build
@@ -88,8 +91,11 @@ SOURCES += sources/main.cpp \
     sources/projectordisplayscreen.cpp \
     sources/imagegenerator.cpp \
     sources/spimageprovider.cpp \
-    sources/mediacontrol.cpp
-HEADERS += headers/softprojector.hpp \
+    sources/mediacontrol.cpp \
+    sources/streamoutput.cpp \
+    sources/streamsettingswidget.cpp
+HEADERS += headers/version.hpp \
+    headers/softprojector.hpp \
     headers/songwidget.hpp \
     headers/biblewidget.hpp \
     headers/editwidget.hpp \
@@ -131,7 +137,9 @@ HEADERS += headers/softprojector.hpp \
     headers/projectordisplayscreen.hpp \
     headers/imagegenerator.hpp \
     headers/spimageprovider.hpp \
-    headers/mediacontrol.hpp
+    headers/mediacontrol.hpp \
+    headers/streamoutput.hpp \
+    headers/streamsettingswidget.hpp
 FORMS += ui/softprojector.ui \
     ui/songwidget.ui \
     ui/biblewidget.ui \

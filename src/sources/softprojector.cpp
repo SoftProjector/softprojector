@@ -19,9 +19,12 @@
 
 #include <QWidget>
 #include "../headers/softprojector.hpp"
+#include "../headers/version.hpp"
 #include "ui_softprojector.h"
 #include "../headers/aboutdialog.hpp"
 #include "../headers/editannouncementdialog.hpp"
+#include <QTemporaryDir>
+#include <filesystem>
 
 SoftProjector::SoftProjector(QWidget *parent)
     : QMainWindow(parent), ui(new Ui::SoftProjectorClass)
@@ -34,20 +37,15 @@ SoftProjector::SoftProjector(QWidget *parent)
     mySettings.general.currentThemeId = theme.getThemeId();
 
     // Update Themes Bible Versions
-    theme.bible.versions = mySettings.bibleSets;
-    theme.bible2.versions = mySettings.bibleSets2;
-    theme.bible3.versions = mySettings.bibleSets3;
-    theme.bible4.versions = mySettings.bibleSets4;
+    for (int i = 0; i < 4; ++i)
+        theme.bible[i].versions = mySettings.bibleSets[i];
 
     //Setting up the Display Screen
-    // desktop = new QDesktopWidget();
-    // NOTE: With virtual desktop, desktop->screen() will always return the main screen,
-    // so this will initialize the Display1 widget on the main screen:
-    pds1 = new ProjectorDisplayScreen();
-    pds2 = new ProjectorDisplayScreen(); //for future
-    pds3 = new ProjectorDisplayScreen(); //for future
-    pds4 = new ProjectorDisplayScreen(); //for future
-    // Don't worry, we'll move it later
+    for (int i = 0; i < 4; ++i)
+        pds[i] = new ProjectorDisplayScreen();
+    const QString streamError = streamOutput.configure(StreamSettings::load());
+    if (!streamError.isEmpty())
+        qWarning() << "Stream server:" << streamError;
 
     bibleWidget = new BibleWidget;
     songWidget = new SongWidget;
@@ -61,6 +59,8 @@ SoftProjector::SoftProjector(QWidget *parent)
     mediaControls = new MediaControl(this);
 
     ui->setupUi(this);
+    if (!streamError.isEmpty())
+        statusBar()->showMessage(tr("Stream unavailable: %1").arg(streamError));
 
     // Create action group for language slections
     languagePath = qApp->applicationDirPath()+QString(QDir::separator())+"translations"+QString(QDir::separator());
@@ -73,7 +73,8 @@ SoftProjector::SoftProjector(QWidget *parent)
     // display window (Mac OS X)
 
     // Apply Settings
-    applySetting(mySettings.general, theme, mySettings.slideSets, mySettings.bibleSets, mySettings.bibleSets2, mySettings.bibleSets3, mySettings.bibleSets4);
+    BibleVersionSettings bsets[4] = {mySettings.bibleSets[0], mySettings.bibleSets[1], mySettings.bibleSets[2], mySettings.bibleSets[3]};
+    applySetting(mySettings.general, theme, mySettings.slideSets, bsets[0], bsets[1], bsets[2], bsets[3]);
 
     positionDisplayWindow();
 
@@ -96,24 +97,28 @@ SoftProjector::SoftProjector(QWidget *parent)
     connect(songWidget, SIGNAL(setArrowCursor()), this, SLOT(setArrowCursor()));
     connect(songWidget, SIGNAL(setWaitCursor()), this, SLOT(setWaitCursor()));
     connect(announceWidget,SIGNAL(sendAnnounce(Announcement,int)), this, SLOT(setAnnounceText(Announcement,int)));
-    connect(pictureWidget, SIGNAL(sendSlideShow(QList<SlideShowItem>&,int,QString)),
-            this, SLOT(setPictureList(QList<SlideShowItem>&,int,QString)));
+    connect(pictureWidget, &PictureWidget::sendSlideShow, this, &SoftProjector::setPictureList);
+    connect(pictureWidget, &PictureWidget::timingChanged, this, [this](bool autoNext, int seconds, bool loop) {
+        // Apply the Pictures tab timing controls to a slideshow that is already live
+        if (pType == PICTURE)
+            setSlideTiming(autoNext, seconds, loop);
+    });
+    slideTimer = new QTimer(this);
+    slideTimer->setSingleShot(true);
+    connect(slideTimer, &QTimer::timeout, this, &SoftProjector::advanceTimedSlide);
     connect(pictureWidget, SIGNAL(sendToSchedule(SlideShow&)),this,SLOT(addToShcedule(SlideShow&)));
     connect(mediaPlayer, SIGNAL(toProjector(VideoInfo&)), this, SLOT(setVideo(VideoInfo&)));
+    connect(mediaPlayer, &MediaWidget::loopChanged, this, &SoftProjector::setVideoLoop);
     connect(editWidget, SIGNAL(updateSongFromDatabase(int,int)), songWidget, SLOT(updateSongFromDatabase(int,int)));
     connect(editWidget, SIGNAL(addedNew(Song,int)), songWidget,SLOT(addNewSong(Song,int)));
     connect(manageDialog, SIGNAL(setMainArrowCursor()), this, SLOT(setArrowCursor()));
     connect(manageDialog, SIGNAL(setMainWaitCursor()), this, SLOT(setWaitCursor()));
     connect(languageGroup, SIGNAL(triggered(QAction*)), this, SLOT(switchLanguage(QAction*)));
-    connect(pds1,SIGNAL(exitSlide()),this,SLOT(on_actionHide_triggered()));
-    connect(pds1,SIGNAL(nextSlide()),this,SLOT(nextSlide()));
-    connect(pds1,SIGNAL(prevSlide()),this,SLOT(prevSlide()));
-    connect(settingsDialog,SIGNAL(updateSettings(GeneralSettings&,Theme&,SlideShowSettings&,
-                                                 BibleVersionSettings&,BibleVersionSettings&,
-                                                 BibleVersionSettings&,BibleVersionSettings&)),
-            this,SLOT(updateSetting(GeneralSettings&,Theme&,SlideShowSettings&,
-                                    BibleVersionSettings&,BibleVersionSettings&,
-                                    BibleVersionSettings&,BibleVersionSettings&)));
+    connect(pds[0], SIGNAL(exitSlide()), this, SLOT(on_actionHide_triggered()));
+    connect(pds[0], SIGNAL(nextSlide()), this, SLOT(nextSlide()));
+    connect(pds[0], SIGNAL(prevSlide()), this, SLOT(prevSlide()));
+    connect(settingsDialog, &SettingsDialog::updateSettings, this, &SoftProjector::updateSetting);
+    connect(settingsDialog, &SettingsDialog::updateStreamSettings, this, &SoftProjector::applyStreamSettings);
     connect(settingsDialog,SIGNAL(positionsDisplayWindow()),this,SLOT(positionDisplayWindow()));
     connect(settingsDialog,SIGNAL(updateScreen()),this,SLOT(updateScreen()));
     connect(songWidget,SIGNAL(addToSchedule(Song&)),this,SLOT(addToShcedule(Song&)));
@@ -172,26 +177,28 @@ SoftProjector::SoftProjector(QWidget *parent)
     ui->verticalLayoutDisplayControls->insertWidget(1,mediaControls);
     mediaControls->setVisible(false);
     mediaControls->setVolume(100);
-    connect(pds1,SIGNAL(videoPositionChanged(qint64)),
-            mediaControls,SLOT(updateTime(qint64)));
-    connect(pds1,SIGNAL(videoDurationChanged(qint64)),
-            mediaControls,SLOT(setMaximumTime(qint64)));
-    connect(pds1,SIGNAL(videoPlaybackStateChanged(QMediaPlayer::State)),
-            mediaControls,SLOT(updatePlayerState(QMediaPlayer::State)));
-    connect(pds1,SIGNAL(videoStopped()),this,SLOT(videoStopped()));
-    connect(mediaControls,SIGNAL(play()),this,SLOT(playVideo()));
-    connect(mediaControls,SIGNAL(pause()),this,SLOT(pauseVideo()));
-    connect(mediaControls,SIGNAL(stop()),this,SLOT(stopVideo()));
-    connect(mediaControls,SIGNAL(volumeChanged(int)),pds1,SLOT(setVideoVolume(int)));
-    connect(mediaControls,SIGNAL(muted(bool)),pds1,SLOT(setVideoMuted(bool)));
-    connect(mediaControls,SIGNAL(timeChanged(qint64)),this,SLOT(setVideoPosition(qint64)));
+    connect(pds[0], SIGNAL(videoPositionChanged(qint64)),
+            mediaControls, SLOT(updateTime(qint64)));
+    connect(pds[0], SIGNAL(videoDurationChanged(qint64)),
+            mediaControls, SLOT(setMaximumTime(qint64)));
+    connect(pds[0], &ProjectorDisplayScreen::videoPlaybackStateChanged,
+            mediaControls, &MediaControl::updatePlayerState);
+    connect(pds[0], SIGNAL(videoStopped()), this, SLOT(videoStopped()));
+    connect(mediaControls, SIGNAL(play()), this, SLOT(playVideo()));
+    connect(mediaControls, SIGNAL(pause()), this, SLOT(pauseVideo()));
+    connect(mediaControls, SIGNAL(stop()), this, SLOT(stopVideo()));
+    connect(mediaControls, SIGNAL(volumeChanged(int)), pds[0], SLOT(setVideoVolume(int)));
+    connect(mediaControls, SIGNAL(muted(bool)), pds[0], SLOT(setVideoMuted(bool)));
+    connect(mediaControls, SIGNAL(timeChanged(qint64)), this, SLOT(setVideoPosition(qint64)));
 
-    version_string = "2.2";
+    version_string = SOFTPROJECTOR_VERSION_LABEL;
     this->setWindowTitle("SoftProjector " + version_string);
+    connect(qApp, &QCoreApplication::aboutToQuit, this, &SoftProjector::shutdownOutputs);
 }
 
 SoftProjector::~SoftProjector()
 {
+    shutdownOutputs();
     saveSettings();
     delete songWidget;
     delete editWidget;
@@ -199,10 +206,8 @@ SoftProjector::~SoftProjector()
     delete announceWidget;
     delete manageDialog;
     delete mediaPlayer;
-    delete pds1;
-    delete pds2;
-    delete pds3;
-    delete pds4;
+    for (int i = 0; i < 4; ++i)
+        delete pds[i];
     delete languageGroup;
     delete settingsDialog;
     delete shpgUP;
@@ -220,121 +225,51 @@ void SoftProjector::positionDisplayWindow()
 
     if (mySettings.general.displayIsOnTop)
     {
-        pds1->setWindowFlags(Qt::WindowStaysOnTopHint);
-        pds2->setWindowFlags(Qt::WindowStaysOnTopHint);
-        pds3->setWindowFlags(Qt::WindowStaysOnTopHint);
-        pds4->setWindowFlags(Qt::WindowStaysOnTopHint);
-    }
-    else
-    {
-        // pds1->setWindowFlags(Qt::WindowStaysOnBottomHint); // Do not show always on top
-        // pds2->setWindowFlags(Qt::WindowStaysOnBottomHint); // Do not show always on top
-        // pds3->setWindowFlags(Qt::WindowStaysOnBottomHint); // Do not show always on top
-        // pds4->setWindowFlags(Qt::WindowStaysOnBottomHint); // Do not show always on top
+        for (int i = 0; i < 4; ++i)
+            pds[i]->setWindowFlags(Qt::WindowStaysOnTopHint);
     }
 
     qDebug()<< "Screen Count: " << QApplication::primaryScreen()->virtualSiblings().count();
 
     if(QApplication::primaryScreen()->virtualSiblings().count() > 1)
     {
-
-        // if (desktop->isVirtualDesktop())
-        {
-            // Move the display widget to screen 1 (secondary screen):
-            pds1->setGeometry(QApplication::primaryScreen()->virtualSiblings().at(mySettings.general.displayScreen)->geometry());
-        }
-
-        pds1->setCursor(Qt::BlankCursor); //Sets a Blank Mouse to the screen
-        pds1->resetImGenSize();
-        pds1->renderPassiveText(theme.passive.backgroundPix,theme.passive.useBackground);
-        pds1->setControlsVisible(false);
+        // Primary display
+        pds[0]->setGeometry(QApplication::primaryScreen()->virtualSiblings().at(mySettings.general.displayScreen)->geometry());
+        pds[0]->setCursor(Qt::BlankCursor);
+        pds[0]->resetImGenSize();
+        pds[0]->renderPassiveText(theme.passive[0].backgroundPix, theme.passive[0].useBackground);
+        pds[0]->setControlsVisible(false);
 
         if(mySettings.general.displayOnStartUp)
         {
-            pds1->showFullScreen();
-
+            pds[0]->showFullScreen();
             ui->actionCloseDisplay->setChecked(true);
             updateCloseDisplayButtons(true);
-
         }
 
-        // check if to display secondary display screen
-        if(mySettings.general.displayScreen2>=0)
+        // Additional displays
+        int displayScreens[4] = {mySettings.general.displayScreen, mySettings.general.displayScreen2,
+                                 mySettings.general.displayScreen3, mySettings.general.displayScreen4};
+        for (int i = 1; i < 4; ++i)
         {
-            hasDisplayScreen2 = true;
-            // if (desktop->isVirtualDesktop())
+            if (displayScreens[i] >= 0)
             {
-                // Move the display widget to screen 1 (secondary screen):
-                pds2->setGeometry(QApplication::primaryScreen()->virtualSiblings().at(mySettings.general.displayScreen2)->geometry());
-                pds2->resetImGenSize();
-
+                hasDisplayScreen[i] = true;
+                pds[i]->setGeometry(QApplication::primaryScreen()->virtualSiblings().at(displayScreens[i])->geometry());
+                pds[i]->resetImGenSize();
+                pds[i]->setCursor(Qt::BlankCursor);
+                pds[i]->renderPassiveText(theme.passive[i].backgroundPix, theme.passive[i].useBackground);
+                pds[i]->setControlsVisible(false);
+                if(mySettings.general.displayOnStartUp)
+                    pds[i]->showFullScreen();
             }
-
-            pds2->setCursor(Qt::BlankCursor); //Sets a Blank Mouse to the screen
-            pds2->renderPassiveText(theme.passive2.backgroundPix,theme.passive2.useBackground);
-            pds2->setControlsVisible(false);
-            if(mySettings.general.displayOnStartUp)
+            else
             {
-                pds2->showFullScreen();
-            }
-        }
-        else
-        {
-            hasDisplayScreen2 = false;
-            pds2->hide();
-        }
-
-        // check if to display tertiary display screen
-        if(mySettings.general.displayScreen3>=0)
-        {
-            hasDisplayScreen3 = true;
-            // if (desktop->isVirtualDesktop())
-            {
-                // Move the display widget to screen 1 (tertiary screen):
-                pds3->setGeometry(QApplication::primaryScreen()->virtualSiblings().at(mySettings.general.displayScreen3)->geometry());
-                pds3->resetImGenSize();
-
-            }
-            pds3->setCursor(Qt::BlankCursor); //Sets a Blank Mouse to the screen
-            pds3->renderPassiveText(theme.passive3.backgroundPix,theme.passive3.useBackground);
-            pds3->setControlsVisible(false);
-            if(mySettings.general.displayOnStartUp)
-            {
-                pds3->showFullScreen();
+                hasDisplayScreen[i] = false;
+                pds[i]->hide();
             }
         }
-        else
-        {
-            hasDisplayScreen3 = false;
-            pds3->hide();
-        }
 
-        // check if to display quaternary display screen
-        if(mySettings.general.displayScreen4>=0)
-        {
-            hasDisplayScreen4 = true;
-            // if (desktop->isVirtualDesktop())
-            {
-                // Move the display widget to screen 1 (quaternary screen):
-                pds4->setGeometry(QApplication::primaryScreen()->virtualSiblings().at(mySettings.general.displayScreen4)->geometry());
-                pds4->resetImGenSize();
-
-            }
-            pds4->setCursor(Qt::BlankCursor); //Sets a Blank Mouse to the screen
-            pds4->renderPassiveText(theme.passive4.backgroundPix,theme.passive4.useBackground);
-            pds4->setControlsVisible(false);
-            if(mySettings.general.displayOnStartUp)
-            {
-                pds4->showFullScreen();
-            }
-        }
-        else
-        {
-            hasDisplayScreen4 = false;
-            pds4->hide();
-        }
-
-        // specify that there is more than one diplay screen(monitor) availbale
         isSingleScreen = false;
     }
     else
@@ -342,13 +277,12 @@ void SoftProjector::positionDisplayWindow()
         // Single monitor only: Do not show on strat up.
         // Will be shown only when items were sent to the projector.
         qDebug()<< "Setting Primary screen";
-        pds1->setGeometry(QApplication::primaryScreen()->virtualSiblings().at(0)->geometry());
-        pds1->resetImGenSize();
+        pds[0]->setGeometry(QApplication::primaryScreen()->virtualSiblings().at(0)->geometry());
+        pds[0]->resetImGenSize();
         showDisplayScreen(false);
         isSingleScreen = true;
-        hasDisplayScreen2 = false;
-        hasDisplayScreen3 = false;
-        hasDisplayScreen4 = false;
+        for (int i = 1; i < 4; ++i)
+            hasDisplayScreen[i] = false;
     }
 }
 
@@ -356,15 +290,15 @@ void SoftProjector::showDisplayScreen(bool show)
 {
     if(show)
     {
-        pds1->showFullScreen();
-        pds1->positionControls(mySettings.general.displayControls);
-        pds1->setControlsVisible(true);
+        pds[0]->showFullScreen();
+        pds[0]->positionControls(mySettings.general.displayControls);
+        pds[0]->setControlsVisible(true);
     }
     else
     {
-        pds1->hide();
+        pds[0]->hide();
         QPixmap p;
-        pds1->renderPassiveText(p,false);
+        pds[0]->renderPassiveText(p,false);
         ui->actionCloseDisplay->setEnabled(false);
     }
 
@@ -401,31 +335,36 @@ void SoftProjector::saveSettings()
 }
 
 void SoftProjector::updateSetting(GeneralSettings &g, Theme &t, SlideShowSettings &ssets,
-                                  BibleVersionSettings &bsets, BibleVersionSettings &bsets2,
-                                  BibleVersionSettings &bsets3, BibleVersionSettings &bsets4)
+                                  BibleVersionSettings bsets[4])
 {
     mySettings.general = g;
     mySettings.slideSets = ssets;
-    mySettings.bibleSets = bsets;
-    mySettings.bibleSets2 = bsets2;
-    mySettings.bibleSets3 = bsets3;
-    mySettings.bibleSets4 = bsets4;
+    for (int i = 0; i < 4; ++i)
+        mySettings.bibleSets[i] = bsets[i];
     mySettings.saveSettings();
     theme = t;
-    bibleWidget->setSettings(mySettings.bibleSets);
+    bibleWidget->setSettings(mySettings.bibleSets[0]);
     pictureWidget->setSettings(mySettings.slideSets);
 
-    theme.bible.versions = mySettings.bibleSets;
-    theme.bible2.versions = mySettings.bibleSets2;
-    theme.bible3.versions = mySettings.bibleSets3;
-    theme.bible4.versions = mySettings.bibleSets4;
+    for (int i = 0; i < 4; ++i)
+        theme.bible[i].versions = mySettings.bibleSets[i];
+}
+
+void SoftProjector::applyStreamSettings(const StreamSettings &settings)
+{
+    const QString error = streamOutput.configure(settings);
+    if (!error.isEmpty())
+        QMessageBox::warning(this, tr("Stream output"), tr("Could not start the OBS browser source: %1").arg(error));
+    else
+        settings.save();
 }
 
 void SoftProjector::applySetting(GeneralSettings &g, Theme &t, SlideShowSettings &s,
                                  BibleVersionSettings &b1, BibleVersionSettings &b2,
                                  BibleVersionSettings &b3, BibleVersionSettings &b4)
 {
-    updateSetting(g,t,s,b1,b2,b3,b4);
+    BibleVersionSettings bsets[4] = {b1, b2, b3, b4};
+    updateSetting(g,t,s,bsets);
 
     // Apply splitter states
     ui->splitter->restoreState(mySettings.spMain.spSplitter);
@@ -462,42 +401,25 @@ void SoftProjector::applySetting(GeneralSettings &g, Theme &t, SlideShowSettings
 
 void SoftProjector::closeEvent(QCloseEvent *event)
 {
-    if(is_schedule_saved || schedule_file_path.isEmpty())
-    {
-        QCoreApplication::exit(0);
+    if (!is_schedule_saved && !confirmSaveSchedule(tr("Do you want to save current schedule?")))
+        event->ignore();
+    else {
+        shutdownOutputs();
         event->accept();
+        qApp->quit();
     }
-    else
-    {
-        QMessageBox mb(this);
-        mb.setWindowTitle(tr("Schedule not saved"));
-        mb.setText(tr("Do you want to save current schedule?"));
-        mb.setIcon(QMessageBox::Question);
-        mb.setStandardButtons(QMessageBox::Save | QMessageBox::Cancel | QMessageBox::Discard);
-        mb.setDefaultButton(QMessageBox::Save);
-        int ret = mb.exec();
+}
 
-        switch (ret)
-        {
-        case QMessageBox::Save:
-            // Save Schedule and close
-            on_actionSaveSchedule_triggered();
-            QCoreApplication::exit(0);
-            event->accept();
-            break;
-        case QMessageBox::Cancel:
-            // Cancel was clicked, do nothing
-            event->ignore();
-            break;
-        case QMessageBox::Discard:
-            // Close without saving
-            QCoreApplication::exit(0);
-            event->accept();
-            break;
-        default:
-            // should never be reached
-            break;
-        }
+void SoftProjector::shutdownOutputs()
+{
+    if (outputsStopped)
+        return;
+    outputsStopped = true;
+    streamOutput.stop();
+    for (auto *display : pds) {
+        display->blockSignals(true);
+        display->stopVideo();
+        display->close();
     }
 }
 
@@ -547,6 +469,9 @@ void SoftProjector::setAnnounceText(Announcement announce, int row)
 {
     currentAnnounce = announce;
     pType = ANNOUCEMENT;
+    slideAutoNext = announce.useAutoNext;
+    slideSeconds = announce.slideTimer;
+    slideLoop = announce.loop;
     ui->widgetMultiVerse->setVisible(false);
     ui->rbMultiVerse->setChecked(false);
     mediaControls->setVisible(false);
@@ -624,10 +549,15 @@ void SoftProjector::setChapterList(QStringList chapter_list, QString caption, QI
     updateScreen();
 }
 
-void SoftProjector::setPictureList(QList<SlideShowItem> &image_list,int row,QString name)
+void SoftProjector::setPictureList(SlideShow &show, int row)
 {
     // Called to show picture list
     pType = PICTURE;
+    slideAutoNext = show.useAutoNext;
+    slideSeconds = show.slideTimer;
+    slideLoop = show.loop;
+    QList<SlideShowItem> &image_list = show.slides;
+    const QString name = show.name;
     showing = true;
     ui->widgetMultiVerse->setVisible(false);
     ui->rbMultiVerse->setChecked(false);
@@ -678,70 +608,46 @@ void SoftProjector::setVideo(VideoInfo &video)
 
 void SoftProjector::playVideo()
 {
-    pds1->playVideo();
-    if(hasDisplayScreen2)
-    {
-        pds2->playVideo();
-    }
-    if(hasDisplayScreen3)
-    {
-        pds3->playVideo();
-    }
-    if(hasDisplayScreen4)
-    {
-        pds4->playVideo();
-    }
+    pds[0]->playVideo();
+    for (int i = 1; i < 4; ++i)
+        if (hasDisplayScreen[i])
+            pds[i]->playVideo();
 }
 
 void SoftProjector::pauseVideo()
 {
-    pds1->pauseVideo();
-    if(hasDisplayScreen2)
-    {
-        pds2->pauseVideo();
-    }
-    if(hasDisplayScreen3)
-    {
-        pds3->pauseVideo();
-    }
-    if(hasDisplayScreen4)
-    {
-        pds4->pauseVideo();
-    }
+    pds[0]->pauseVideo();
+    for (int i = 1; i < 4; ++i)
+        if (hasDisplayScreen[i])
+            pds[i]->pauseVideo();
 }
 
 void SoftProjector::stopVideo()
 {
-    pds1->stopVideo();
-    if(hasDisplayScreen2)
-    {
-        pds2->stopVideo();
-    }
-    if(hasDisplayScreen3)
-    {
-        pds3->stopVideo();
-    }
-    if(hasDisplayScreen4)
-    {
-        pds4->stopVideo();
-    }
+    pds[0]->stopVideo();
+    for (int i = 1; i < 4; ++i)
+        if (hasDisplayScreen[i])
+            pds[i]->stopVideo();
+}
+
+void SoftProjector::setVideoLoop(bool loop)
+{
+    // Apply the Media tab's Loop checkbox to a video that is already live
+    if (pType != VIDEO)
+        return;
+    currentVideo.loop = loop;
+    pds[0]->setVideoLoop(loop);
+    for (int i = 1; i < 4; ++i)
+        if (hasDisplayScreen[i])
+            pds[i]->setVideoLoop(loop);
 }
 
 void SoftProjector::setVideoPosition(qint64 position)
 {
-    pds1->setVideoPosition(position);
-    if(hasDisplayScreen2)
-    {
-        pds2->setVideoPosition(position);
-    }
-    if(hasDisplayScreen3)
-    {
-        pds3->setVideoPosition(position);
-    }
-    if(hasDisplayScreen4)
-    {
-        pds4->setVideoPosition(position);
-    }
+    pds[0]->setVideoPosition(position);
+    for (int i = 1; i < 4; ++i)
+        if (hasDisplayScreen[i])
+            pds[i]->setVideoPosition(position);
 }
 
 void SoftProjector::videoStopped()
@@ -776,50 +682,23 @@ void SoftProjector::updateScreen()
     if(!showing)
     {
         // Do not display any text:
-        pds1->renderPassiveText(theme.passive.backgroundPix,theme.passive.useBackground);
+        if (streamOutput.settings().enabled)
+            streamOutput.clear();
+        pds[0]->renderPassiveText(theme.passive[0].backgroundPix, theme.passive[0].useBackground);
 
         if(isSingleScreen)
             showDisplayScreen(false);
 
-        if(hasDisplayScreen2)
-        {
-            if(!theme.passive2.useDisp1settings)
-            {
-                pds2->renderPassiveText(theme.passive2.backgroundPix,theme.passive2.useBackground);
+        for (int i = 1; i < 4; ++i) {
+            if (hasDisplayScreen[i]) {
+                if (!theme.passive[i].useDisp1settings) {
+                    pds[i]->renderPassiveText(theme.passive[i].backgroundPix, theme.passive[i].useBackground);
+                } else {
+                    pds[i]->renderPassiveText(theme.passive[0].backgroundPix, theme.passive[0].useBackground);
+                }
             }
-            else
-            {
-                pds2->renderPassiveText(theme.passive.backgroundPix,theme.passive.useBackground);
-            }
-
         }
-
-        if(hasDisplayScreen3)
-        {
-            if(!theme.passive3.useDisp1settings)
-            {
-                pds3->renderPassiveText(theme.passive3.backgroundPix,theme.passive3.useBackground);
-            }
-            else
-            {
-                pds3->renderPassiveText(theme.passive.backgroundPix,theme.passive.useBackground);
-            }
-
-        }
-
-        if(hasDisplayScreen4)
-        {
-            if(!theme.passive4.useDisp1settings)
-            {
-                pds4->renderPassiveText(theme.passive4.backgroundPix,theme.passive4.useBackground);
-            }
-            else
-            {
-                pds4->renderPassiveText(theme.passive.backgroundPix,theme.passive.useBackground);
-            }
-
-        }
-           stopVideo();
+        stopVideo();
         ui->actionShow->setEnabled(true);
         ui->actionHide->setEnabled(false);
         ui->actionClear->setEnabled(false);
@@ -828,12 +707,12 @@ void SoftProjector::updateScreen()
     {
         if(isSingleScreen)
         {
-            if(pds1->isHidden())
+            if(pds[0]->isHidden())
                 showDisplayScreen(true);
         }
         else
         {
-            if(pds1->isHidden() || !ui->actionCloseDisplay->isChecked())
+            if(pds[0]->isHidden() || !ui->actionCloseDisplay->isChecked())
             {
                 ui->actionCloseDisplay->trigger();
             }
@@ -875,6 +754,43 @@ void SoftProjector::updateScreen()
             break;
         }
     }
+    else if (!new_list && streamOutput.settings().enabled)
+        streamOutput.clear();
+
+    if (!new_list)
+        restartSlideTimer();
+}
+
+void SoftProjector::setSlideTiming(bool useAutoNext, int seconds, bool loop)
+{
+    slideAutoNext = useAutoNext;
+    slideSeconds = seconds;
+    slideLoop = loop;
+    restartSlideTimer();
+}
+
+void SoftProjector::restartSlideTimer()
+{
+    // Every slide change restarts the countdown, so a manual change gets the full time.
+    const bool timedType = pType == PICTURE || pType == ANNOUCEMENT;
+    const int count = ui->listShow->count();
+    const int current = ui->listShow->currentRow();
+    const bool hasNext = current >= 0 && (current < count - 1 || slideLoop);
+    if (showing && timedType && slideAutoNext && slideSeconds > 0 && count > 1 && hasNext)
+        slideTimer->start(slideSeconds * 1000);
+    else
+        slideTimer->stop();
+}
+
+void SoftProjector::advanceTimedSlide()
+{
+    const int count = ui->listShow->count();
+    const int current = ui->listShow->currentRow();
+    if (current < count - 1)
+        ui->listShow->setCurrentRow(current + 1);
+    else if (slideLoop)
+        ui->listShow->setCurrentRow(0);
+    // Changing the row updates the screen, which restarts the timer when it should keep going.
 }
 
 void SoftProjector::showBible()
@@ -886,188 +802,99 @@ void SoftProjector::showBible()
         if(ui->listShow->item(i)->isSelected())
             currentRows.append(i);
     }
-    pds1->renderBibleText(bibleWidget->bible.getCurrentVerseAndCaption(
-                              currentRows,theme.bible,mySettings.bibleSets),
-                          theme.bible);
-    if(hasDisplayScreen2)
-    {
-        if(!theme.bible2.useDisp1settings)
-        {
-            pds2->renderBibleText(bibleWidget->bible.
-                                  getCurrentVerseAndCaption(currentRows,theme.bible2,
-                                                            mySettings.bibleSets2),theme.bible2);
-        }
-        else
-        {
-            pds2->renderBibleText(bibleWidget->bible.
-                                  getCurrentVerseAndCaption(currentRows,theme.bible,
-                                                            mySettings.bibleSets),theme.bible);
+    pds[0]->renderBibleText(bibleWidget->bible.getCurrentVerseAndCaption(
+                              currentRows,theme.bible[0],mySettings.bibleSets[0]),
+                          theme.bible[0]);
+    for (int i = 1; i < 4; ++i) {
+        if (hasDisplayScreen[i]) {
+            if (!theme.bible[i].useDisp1settings) {
+                pds[i]->renderBibleText(bibleWidget->bible.
+                                      getCurrentVerseAndCaption(currentRows,theme.bible[i],
+                                                                mySettings.bibleSets[i]),theme.bible[i]);
+            } else {
+                pds[i]->renderBibleText(bibleWidget->bible.
+                                      getCurrentVerseAndCaption(currentRows,theme.bible[0],
+                                                                mySettings.bibleSets[0]),theme.bible[0]);
+            }
         }
     }
-
-    if(hasDisplayScreen3)
-    {
-        if(!theme.bible3.useDisp1settings)
-        {
-            pds3->renderBibleText(bibleWidget->bible.
-                                  getCurrentVerseAndCaption(currentRows,theme.bible3,
-                                                            mySettings.bibleSets3),theme.bible3);
-        }
-        else
-        {
-            pds3->renderBibleText(bibleWidget->bible.
-                                  getCurrentVerseAndCaption(currentRows,theme.bible,
-                                                            mySettings.bibleSets),theme.bible);
-        }
-    }
-
-    if(hasDisplayScreen4)
-    {
-        if(!theme.bible4.useDisp1settings)
-        {
-            pds4->renderBibleText(bibleWidget->bible.
-                                  getCurrentVerseAndCaption(currentRows,theme.bible4,
-                                                            mySettings.bibleSets4),theme.bible4);
-        }
-        else
-        {
-            pds4->renderBibleText(bibleWidget->bible.
-                                  getCurrentVerseAndCaption(currentRows,theme.bible,
-                                                            mySettings.bibleSets),theme.bible);
-        }
+    if (streamOutput.settings().enabled) {
+        BibleSettings streamBible;
+        BibleVersionSettings versions;
+        versions.primaryBible = streamOutput.settings().bibleId.isEmpty()
+                ? mySettings.bibleSets[0].primaryBible : streamOutput.settings().bibleId;
+        streamOutput.renderBible(bibleWidget->bible.getCurrentVerseAndCaption(
+                currentRows, streamBible, versions));
     }
 }
 
 void SoftProjector::showSong(int currentRow)
 {
     // Get Song Settings
-    SongSettings s1 = theme.song;
-    SongSettings s2 = theme.song2;
-    SongSettings s3 = theme.song3;
-    SongSettings s4 = theme.song4;
+    SongSettings s[4] = {theme.song[0], theme.song[1], theme.song[2], theme.song[3]};
 
     // Apply Song specific settings if there is one
     if(current_song.usePrivateSettings)
     {
-        current_song.getSettings(s1);
-        current_song.getSettings(s2);
-        current_song.getSettings(s3);
-        current_song.getSettings(s4);
+        for (int i = 0; i < 4; ++i)
+            current_song.getSettings(s[i]);
     }
 
-    pds1->renderSongText(current_song.getStanza(currentRow),s1);
-    if(hasDisplayScreen2)
-    {
-        if(!theme.song2.useDisp1settings)
-        {
-            pds2->renderSongText(current_song.getStanza(currentRow),s2);
-        }
-        else
-        {
-            pds2->renderSongText(current_song.getStanza(currentRow),s1);
+    pds[0]->renderSongText(current_song.getStanza(currentRow),s[0]);
+    for (int i = 1; i < 4; ++i) {
+        if (hasDisplayScreen[i]) {
+            if (!theme.song[i].useDisp1settings) {
+                pds[i]->renderSongText(current_song.getStanza(currentRow),s[i]);
+            } else {
+                pds[i]->renderSongText(current_song.getStanza(currentRow),s[0]);
+            }
         }
     }
-    if(hasDisplayScreen3)
-    {
-        if(!theme.song3.useDisp1settings)
-        {
-            pds3->renderSongText(current_song.getStanza(currentRow),s3);
-        }
-        else
-        {
-            pds3->renderSongText(current_song.getStanza(currentRow),s1);
-        }
-    }
-    if(hasDisplayScreen4)
-    {
-        if(!theme.song4.useDisp1settings)
-        {
-            pds4->renderSongText(current_song.getStanza(currentRow),s4);
-        }
-        else
-        {
-            pds4->renderSongText(current_song.getStanza(currentRow),s1);
-        }
-    }
-
+    if (streamOutput.settings().enabled)
+        streamOutput.renderSong(current_song.getStanza(currentRow));
 }
 
 void SoftProjector::showAnnounce(int currentRow)
 {
-    pds1->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce);
-    if(hasDisplayScreen2)
-    {
-        if(!theme.announce2.useDisp1settings)
-        {
-            pds2->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce2);
-        }
-        else
-        {
-            pds2->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce);
+    pds[0]->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce[0]);
+    for (int i = 1; i < 4; ++i) {
+        if (hasDisplayScreen[i]) {
+            if (!theme.announce[i].useDisp1settings) {
+                pds[i]->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce[i]);
+            } else {
+                pds[i]->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce[0]);
+            }
         }
     }
-    if(hasDisplayScreen3)
-    {
-        if(!theme.announce3.useDisp1settings)
-        {
-            pds3->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce3);
-        }
-        else
-        {
-            pds3->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce);
-        }
-    }
-    if(hasDisplayScreen4)
-    {
-        if(!theme.announce4.useDisp1settings)
-        {
-            pds4->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce4);
-        }
-        else
-        {
-            pds4->renderAnnounceText(currentAnnounce.getAnnounceSlide(currentRow),theme.announce);
-        }
-    }
+    if (streamOutput.settings().enabled)
+        streamOutput.renderAnnouncement(currentAnnounce.getAnnounceSlide(currentRow));
 }
 
 void SoftProjector::showPicture(int currentRow)
 {
-    pds1->renderSlideShow(pictureShowList.at(currentRow).image,mySettings.slideSets);
-    if(hasDisplayScreen2)
-    {
-        pds2->renderSlideShow(pictureShowList.at(currentRow).image,mySettings.slideSets);
-    }
-    if(hasDisplayScreen3)
-    {
-        pds3->renderSlideShow(pictureShowList.at(currentRow).image,mySettings.slideSets);
-    }
-    if(hasDisplayScreen4)
-    {
-        pds4->renderSlideShow(pictureShowList.at(currentRow).image,mySettings.slideSets);
+    pds[0]->renderSlideShow(pictureShowList.at(currentRow).image,mySettings.slideSets);
+    for (int i = 1; i < 4; ++i)
+        if (hasDisplayScreen[i])
+            pds[i]->renderSlideShow(pictureShowList.at(currentRow).image,mySettings.slideSets);
+    if (streamOutput.settings().enabled) {
+        const SlideShowItem &slide = pictureShowList.at(currentRow);
+        QPixmap original(slide.path);
+        streamOutput.renderPicture(original.isNull() ? slide.image : original);
     }
 }
 
 void SoftProjector::showVideo()
 {
-    pds1->renderVideo(currentVideo);
-    pds1->setVideoVolume(100);
-    if(hasDisplayScreen2)
-    {
-        pds2->setVideoVolume(0);
-        pds2->setVideoMuted(true);
-        pds2->renderVideo(currentVideo);
-    }
-    if(hasDisplayScreen3)
-    {
-        pds3->setVideoVolume(0);
-        pds3->setVideoMuted(true);
-        pds3->renderVideo(currentVideo);
-    }
-    if(hasDisplayScreen4)
-    {
-        pds4->setVideoVolume(0);
-        pds4->setVideoMuted(true);
-        pds4->renderVideo(currentVideo);
+    if (streamOutput.settings().enabled)
+        streamOutput.clear();
+    pds[0]->renderVideo(currentVideo);
+    pds[0]->setVideoVolume(100);
+    for (int i = 1; i < 4; ++i) {
+        if (hasDisplayScreen[i]) {
+            pds[i]->setVideoVolume(0);
+            pds[i]->setVideoMuted(true);
+            pds[i]->renderVideo(currentVideo);
+        }
     }
 }
 
@@ -1085,19 +912,13 @@ void SoftProjector::on_actionHide_triggered()
 
 void SoftProjector::on_actionClear_triggered()
 {
-    pds1->renderNotText();
-    if(hasDisplayScreen2)
-    {
-        pds2->renderNotText();
-    }
-    if(hasDisplayScreen3)
-    {
-        pds3->renderNotText();
-    }
-    if(hasDisplayScreen4)
-    {
-        pds4->renderNotText();
-    }
+    slideTimer->stop(); // Showing again restarts the timed slides
+    if (streamOutput.settings().enabled)
+        streamOutput.clear();
+    pds[0]->renderNotText();
+    for (int i = 1; i < 4; ++i)
+        if (hasDisplayScreen[i])
+            pds[i]->renderNotText();
     ui->actionClear->setEnabled(false);
     ui->actionShow->setEnabled(true);
 //    ui->actionHide->setEnabled(false);
@@ -1107,36 +928,20 @@ void SoftProjector::on_actionCloseDisplay_triggered()
 {
     if(ui->actionCloseDisplay->isChecked())
     {
-        pds1->showFullScreen();
-        if(hasDisplayScreen2)
-        {
-            pds2->showFullScreen();
-        }
-        if(hasDisplayScreen3)
-        {
-            pds3->showFullScreen();
-        }
-        if(hasDisplayScreen4)
-        {
-            pds4->showFullScreen();
-        }
+        pds[0]->showFullScreen();
+        for (int i = 1; i < 4; ++i)
+            if (hasDisplayScreen[i])
+                pds[i]->showFullScreen();
     }
     else
     {
-        pds1->hide();
-        if(hasDisplayScreen2)
-        {
-            pds2->hide();
-        }
-        if(hasDisplayScreen3)
-        {
-            pds3->hide();
-        }
-        if(hasDisplayScreen4)
-        {
-            pds4->hide();
-        }
+        pds[0]->hide();
+        for (int i = 1; i < 4; ++i)
+            if (hasDisplayScreen[i])
+                pds[i]->hide();
         showing = false;
+        if (streamOutput.settings().enabled)
+            streamOutput.clear();
     }
 
     updateCloseDisplayButtons(ui->actionCloseDisplay->isChecked());
@@ -1152,7 +957,8 @@ void SoftProjector::updateCloseDisplayButtons(bool isOn)
 
 void SoftProjector::on_actionSettings_triggered()
 {
-    settingsDialog->loadSettings(mySettings.general,theme,mySettings.slideSets, mySettings.bibleSets,mySettings.bibleSets2,mySettings.bibleSets3,mySettings.bibleSets4);
+    settingsDialog->loadSettings(mySettings.general,theme,mySettings.slideSets,
+                                 mySettings.bibleSets.data(), streamOutput.settings());
     settingsDialog->exec();
 }
 
@@ -1332,7 +1138,8 @@ void SoftProjector::on_actionManage_Database_triggered()
             t.setThemeId(sq.value(0).toInt());
             t.loadTheme();
             g.currentThemeId = t.getThemeId();
-            updateSetting(g,t,mySettings.slideSets,mySettings.bibleSets,mySettings.bibleSets2,mySettings.bibleSets3,mySettings.bibleSets4);
+            BibleVersionSettings bsets[4] = {mySettings.bibleSets[0], mySettings.bibleSets[1], mySettings.bibleSets[2], mySettings.bibleSets[3]};
+            updateSetting(g,t,mySettings.slideSets,bsets);
             updateScreen();
         }
     }
@@ -1341,34 +1148,34 @@ void SoftProjector::on_actionManage_Database_triggered()
     if (manageDialog->reload_bible)
     {
         // check if Primary bible has been removed
-        sq.exec("SELECT * FROM BibleVersions WHERE id = " + mySettings.bibleSets.primaryBible);
+        sq.exec("SELECT * FROM BibleVersions WHERE id = " + mySettings.bibleSets[0].primaryBible);
         if (!sq.first())
         {
             // If original primary bible has been removed, set first bible in the list to be primary
             sq.clear();
             sq.exec("SELECT id FROM BibleVersions");
             sq.first();
-            mySettings.bibleSets.primaryBible = sq.value(0).toString();
+            mySettings.bibleSets[0].primaryBible = sq.value(0).toString();
         }
         sq.clear();
 
         // check if secondary bible has been removed, if yes, set secondary to "none"
-        sq.exec("SELECT * FROM BibleVersions WHERE id = " + mySettings.bibleSets.secondaryBible);
+        sq.exec("SELECT * FROM BibleVersions WHERE id = " + mySettings.bibleSets[0].secondaryBible);
         if (!sq.first())
-            mySettings.bibleSets.secondaryBible = "none";
+            mySettings.bibleSets[0].secondaryBible = "none";
         sq.clear();
 
         // check if trinary bible has been removed, if yes, set secondary to "none"
-        sq.exec("SELECT * FROM BibleVersions WHERE id = " + mySettings.bibleSets.trinaryBible);
+        sq.exec("SELECT * FROM BibleVersions WHERE id = " + mySettings.bibleSets[0].trinaryBible);
         if (!sq.first())
-            mySettings.bibleSets.trinaryBible = "none";
+            mySettings.bibleSets[0].trinaryBible = "none";
         sq.clear();
 
         // check if operator bible has been removed, if yes, set secondary to "same"
-        sq.exec("SELECT * FROM BibleVersions WHERE id = " + mySettings.bibleSets.operatorBible);
+        sq.exec("SELECT * FROM BibleVersions WHERE id = " + mySettings.bibleSets[0].operatorBible);
         if (!sq.first())
-            mySettings.bibleSets.operatorBible = "same";
-        bibleWidget->setSettings(mySettings.bibleSets);
+            mySettings.bibleSets[0].operatorBible = "same";
+        bibleWidget->setSettings(mySettings.bibleSets[0]);
     }
 }
 
@@ -1801,7 +1608,7 @@ void SoftProjector::on_actionPrint_triggered()
     p = new PrintPreviewDialog(this);
     if(ui->projectTab->currentIndex() == 0)
     {
-        p->setText(mySettings.bibleSets.operatorBible + "," + mySettings.bibleSets.primaryBible,
+        p->setText(mySettings.bibleSets[0].operatorBible + "," + mySettings.bibleSets[0].primaryBible,
                    bibleWidget->getCurrentBook(),bibleWidget->getCurrentChapter());
         p->exec();
     }
@@ -2048,7 +1855,7 @@ void SoftProjector::on_listWidgetSchedule_doubleClicked(const QModelIndex &index
     {
         ui->projectTab->setCurrentIndex(2);
         pictureWidget->sendToPreviewFromSchedule(s.slideshow);
-        setPictureList(s.slideshow.slides,0,s.slideshow.name);
+        setPictureList(s.slideshow,0);
     }
     else if(s.stype == "media")
     {
@@ -2146,33 +1953,8 @@ void SoftProjector::on_actionMoveScheduleBottom_triggered()
 
 void SoftProjector::on_actionNewSchedule_triggered()
 {
-    if(!is_schedule_saved && !schedule_file_path.isEmpty())
-    {
-        QMessageBox mb(this);
-        mb.setWindowTitle(tr("Save Schedule?"));
-        mb.setText(tr("Do you want to save current schedule before creating a new schedule?"));
-        mb.setIcon(QMessageBox::Question);
-        mb.setStandardButtons(QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
-        mb.setDefaultButton(QMessageBox::Yes);
-        int ret = mb.exec();
-
-        switch (ret)
-        {
-        case QMessageBox::Yes:
-            // Yes to save unsaved schedule and contiue creating new schedule
-            on_actionSaveSchedule_triggered();
-            break;
-        case QMessageBox::No:
-            // No to save unsaved schedule and continue to create new schedule
-            break;
-        case QMessageBox::Cancel:
-            // Cancel all
-            return;
-        default:
-            // should never be reached
-            break;
-        }
-    }
+    if (!is_schedule_saved && !confirmSaveSchedule(tr("Do you want to save current schedule before creating a new schedule?")))
+        return;
 
     schedule_file_path = "untitled.spsc";
     schedule.clear();
@@ -2183,42 +1965,18 @@ void SoftProjector::on_actionNewSchedule_triggered()
 
 void SoftProjector::on_actionOpenSchedule_triggered()
 {
-    if(!is_schedule_saved && !schedule_file_path.isEmpty())
-    {
-        QMessageBox mb(this);
-        mb.setWindowTitle(tr("Save Schedule?"));
-        mb.setText(tr("Do you want to save current schedule before opening a new schedule?"));
-        mb.setIcon(QMessageBox::Question);
-        mb.setStandardButtons(QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
-        mb.setDefaultButton(QMessageBox::Yes);
-        int ret = mb.exec();
-
-        switch (ret)
-        {
-        case QMessageBox::Yes:
-            // Yes to save unsaved schedule and contiue opening new schedule
-            on_actionSaveSchedule_triggered();
-            break;
-        case QMessageBox::No:
-            // No to save unsaved schedule and continue opening new schedule
-            break;
-        case QMessageBox::Cancel:
-            // Cancel all
-            return;
-        default:
-            // should never be reached
-            break;
-        }
-    }
+    if (!is_schedule_saved && !confirmSaveSchedule(tr("Do you want to save current schedule before opening a new schedule?")))
+        return;
 
     QString path = QFileDialog::getOpenFileName(this,tr("Open SoftProjector schedule:"),".",
                                                 tr("SoftProjector schedule file ") + "(*.spsc)");
     if(!path.isEmpty())
     {
-        schedule_file_path = path;
-        openSchedule();
-        is_schedule_saved = true;
-        updateWindowText();
+        if (openSchedule(path)) {
+            schedule_file_path = path;
+            is_schedule_saved = true;
+            updateWindowText();
+        }
     }
 }
 
@@ -2227,7 +1985,7 @@ void SoftProjector::on_actionSaveSchedule_triggered()
     if(schedule_file_path.isEmpty() || schedule_file_path.startsWith("untitled"))
         on_actionSaveScheduleAs_triggered();
     else
-        saveSchedule(false);
+        saveSchedule(schedule_file_path);
     updateWindowText();
 }
 
@@ -2237,11 +1995,9 @@ void SoftProjector::on_actionSaveScheduleAs_triggered()
                                                 tr("SoftProjector schedule file ") + "(*.spsc)");
     if(!path.isEmpty())
     {
-        if(path.endsWith(".spsc"))
-            schedule_file_path = path;
-        else
-            schedule_file_path = path + ".spsc";
-        saveSchedule(true);
+        const QString target = path.endsWith(".spsc") ? path : path + ".spsc";
+        if (saveSchedule(target))
+            schedule_file_path = target;
     }
 
     updateWindowText();
@@ -2249,33 +2005,8 @@ void SoftProjector::on_actionSaveScheduleAs_triggered()
 
 void SoftProjector::on_actionCloseSchedule_triggered()
 {
-    if(!is_schedule_saved && !schedule_file_path.isEmpty())
-    {
-        QMessageBox mb(this);
-        mb.setWindowTitle(tr("Save Schedule?"));
-        mb.setText(tr("Do you want to save current schedule before closing it?"));
-        mb.setIcon(QMessageBox::Question);
-        mb.setStandardButtons(QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
-        mb.setDefaultButton(QMessageBox::Yes);
-        int ret = mb.exec();
-
-        switch (ret)
-        {
-        case QMessageBox::Yes:
-            // Yes to save unsaved schedule and contiue creating new schedule
-            on_actionSaveSchedule_triggered();
-            break;
-        case QMessageBox::No:
-            // No to save unsaved schedule and continue to create new schedule
-            break;
-        case QMessageBox::Cancel:
-            // Cancel all
-            return;
-        default:
-            // should never be reached
-            break;
-        }
-    }
+    if (!is_schedule_saved && !confirmSaveSchedule(tr("Do you want to save current schedule before closing it?")))
+        return;
 
     schedule_file_path.clear();
     schedule.clear();
@@ -2284,98 +2015,115 @@ void SoftProjector::on_actionCloseSchedule_triggered()
     updateWindowText();
 }
 
-void SoftProjector::saveSchedule(bool overWrite)
+bool SoftProjector::confirmSaveSchedule(const QString &question)
 {
-    // Save schedule as s SQLite database file
-    QProgressDialog progress;
-    progress.setMaximum(0);
-    progress.setLabelText(tr("Saving schedule file..."));
-    progress.show();
+    const auto choice = QMessageBox::question(this, tr("Save Schedule?"), question,
+                                               QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+                                               QMessageBox::Save);
+    if (choice == QMessageBox::Discard)
+        return true;
+    if (choice != QMessageBox::Save)
+        return false;
+    on_actionSaveSchedule_triggered();
+    return is_schedule_saved;
+}
+
+bool SoftProjector::saveSchedule(const QString &path)
+{
+    // Build beside the destination so replacing it never destroys the old file on failure.
+    QTemporaryDir tempDir(QFileInfo(path).absolutePath() + "/.softprojector-XXXXXX");
+    const QString tempPath = tempDir.path() + "/schedule.spsc";
+    const bool updating = path == schedule_file_path && QFile::exists(path);
+    if (!tempDir.isValid() || (updating && !QFile::copy(path, tempPath))) {
+        QMessageBox::warning(this, tr("Save Schedule"), tr("Could not prepare schedule file for saving."));
+        return false;
+    }
+
+    const QList<Schedule> original = schedule;
+    if (!updating)
+        for (Schedule &item : schedule)
+            item.scid = -1;
+
+    bool saved = false;
+    QString error;
     {
-        bool db_exist = QFile::exists(schedule_file_path);
-        if(db_exist && overWrite)
-        {
-            if(!QFile::remove(schedule_file_path))
-            {
-                QMessageBox mb(this);
-                mb.setText(tr("An error has ocured when overwriting existing file.\n"
-                              "Please try again with different file name."));
-                mb.setIcon(QMessageBox::Information);
-                mb.setStandardButtons(QMessageBox::Ok);
-                mb.exec();
-                return;
-            }
-            else
-                db_exist = false;
-        }
         QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE","spsc");
-        db.setDatabaseName(schedule_file_path);
+        db.setDatabaseName(tempPath);
         if(db.open())
         {
             QSqlQuery sq(db);
-            sq.exec("PRAGMA user_version = 2");
-            sq.exec("CREATE TABLE IF NOT EXISTS 'schedule' ('id' INTEGER PRIMARY KEY  AUTOINCREMENT  NOT NULL, "
+            saved = db.transaction();
+            saved = saved && sq.exec("PRAGMA user_version = 2");
+            saved = saved && sq.exec("CREATE TABLE IF NOT EXISTS 'schedule' ('id' INTEGER PRIMARY KEY  AUTOINCREMENT  NOT NULL, "
                     "'stype' TEXT, 'name' TEXT, 'sorder' INTEGER )");
-            sq.exec("CREATE TABLE IF NOT EXISTS 'bible' ('scid' INTEGER, 'verseIds' TEXT, 'caption' TEXT, 'captionLong' TEXT)");
-            sq.exec("CREATE TABLE IF NOT EXISTS 'song' ('scid' INTEGER, 'songid' INTEGER, 'sbid' INTEGER, 'sbName' TEXT, "
+            saved = saved && sq.exec("CREATE TABLE IF NOT EXISTS 'bible' ('scid' INTEGER, 'verseIds' TEXT, 'caption' TEXT, 'captionLong' TEXT)");
+            saved = saved && sq.exec("CREATE TABLE IF NOT EXISTS 'song' ('scid' INTEGER, 'songid' INTEGER, 'sbid' INTEGER, 'sbName' TEXT, "
                     "'number' INTEGER, 'title' TEXT, 'category' INTEGER, 'tune' TEXT, 'wordsBy' TEXT, 'musicBy' TEXT, "
                     "'songText' TEXT, 'notes' TEXT, 'usePrivate' BOOL, 'alignV' INTEGER, 'alignH' INTEGER, 'color' INTEGER, "
                     "'font' TEXT, 'infoColor' INTEGER, 'infoFont' TEXT, 'endingColor' INTEGER, 'endingFont' TEXT, "
                     "'useBack' BOOL, 'backImage' BLOB, 'backName' TEXT)");
-            sq.exec("CREATE TABLE IF NOT EXISTS 'slideshow' ('scid' INTEGER, 'ssid' INTEGER, 'name' TEXT, 'info' TEXT)");
-            sq.exec("CREATE TABLE IF NOT EXISTS 'slides' ('scid' INTEGER, 'sid' INTEGER, 'name' TEXT, 'path' TEXT, "
+            saved = saved && sq.exec("CREATE TABLE IF NOT EXISTS 'slideshow' ('scid' INTEGER, 'ssid' INTEGER, 'name' TEXT, 'info' TEXT, "
+                    "'useAuto' BOOL, 'loop' BOOL, 'slideTimer' INTEGER)");
+            if (saved) {
+                // A schedule saved before Beta 3 keeps its old slideshow table when updated
+                QStringList columns;
+                sq.exec("PRAGMA table_info(slideshow)");
+                while (sq.next())
+                    columns.append(sq.value(1).toString());
+                if (!columns.contains("useAuto"))
+                    saved = sq.exec("ALTER TABLE slideshow ADD COLUMN 'useAuto' BOOL DEFAULT 0");
+                if (saved && !columns.contains("loop"))
+                    saved = sq.exec("ALTER TABLE slideshow ADD COLUMN 'loop' BOOL DEFAULT 0");
+                if (saved && !columns.contains("slideTimer"))
+                    saved = sq.exec("ALTER TABLE slideshow ADD COLUMN 'slideTimer' INTEGER DEFAULT 10");
+            }
+            saved = saved && sq.exec("CREATE TABLE IF NOT EXISTS 'slides' ('scid' INTEGER, 'sid' INTEGER, 'name' TEXT, 'path' TEXT, "
                     "'porder' INTEGER, 'image' BLOB, 'imageSmall' BLOB, 'imagePreview' BLOB)");
-            sq.exec("CREATE TABLE IF NOT EXISTS 'media' ('scid' INTEGER, 'name' TEXT, 'path' TEXT, 'aRatio' INTEGER)");
-            sq.exec("CREATE TABLE IF NOT EXISTS 'announce' ('scid' INTEGER, 'aId' INTEGER, 'title' TEXT, 'aText' TEXT, "
+            saved = saved && sq.exec("CREATE TABLE IF NOT EXISTS 'media' ('scid' INTEGER, 'name' TEXT, 'path' TEXT, 'aRatio' INTEGER)");
+            saved = saved && sq.exec("CREATE TABLE IF NOT EXISTS 'announce' ('scid' INTEGER, 'aId' INTEGER, 'title' TEXT, 'aText' TEXT, "
                     "'usePrivate' BOOL, 'useAuto' BOOL, 'loop' BOOL, 'slideTimer' INTEGER, 'font' TEXT, 'color' INTEGER, "
                     "'useBack' BOOL, 'backImage' BLOB, 'backPath' TEXT, 'alignV' INTEGER, 'alignH' INTEGER)");
-            if(db_exist)
-                saveScheduleUpdate(sq);
+            saved = saved && saveScheduleUpdate(sq);
+            if (saved)
+                saved = db.commit();
             else
-                saveScheduleNew(sq);
+                db.rollback();
+            error = sq.lastError().text();
         }
+        else
+            error = db.lastError().text();
+        db.close();
     }
     QSqlDatabase::removeDatabase("spsc");
-    is_schedule_saved = true;
-    progress.close();
-}
-
-void SoftProjector::saveScheduleNew(QSqlQuery &q)
-{
-    for(int i(0);i < schedule.count();++i)
-    {
-        Schedule sc =  schedule.at(i);
-        q.exec(QString("INSERT INTO schedule (stype,name,sorder) VALUES('%1','%2',%3)")
-               .arg(sc.stype).arg(sc.name).arg(i+1));
-        q.exec("SELECT seq FROM sqlite_sequence WHERE name = 'schedule'");
-        q.first();
-        sc.scid = q.value(0).toInt();
-        q.clear();
-        if(sc.stype == "bible")
-            saveScheduleItemNew(q,sc.scid,sc.bible);
-        else if(sc.stype == "song")
-            saveScheduleItemNew(q,sc.scid,sc.song);
-        else if(sc.stype == "slideshow")
-            saveScheduleItemNew(q,sc.scid,sc.slideshow);
-        else if(sc.stype == "media")
-            saveScheduleItemNew(q,sc.scid,sc.media);
-        else if(sc.stype == "announce")
-            saveScheduleItemNew(q,sc.scid,sc.announce);
-        schedule.replace(i,sc);
+    if (saved) {
+        std::error_code ec;
+        std::filesystem::rename(std::filesystem::u8path(tempPath.toUtf8().constData()),
+                                std::filesystem::u8path(QFileInfo(path).absoluteFilePath().toUtf8().constData()), ec);
+        if (ec) {
+            saved = false;
+            error = QString::fromStdString(ec.message());
+        }
     }
+    if (!saved) {
+        schedule = original;
+        QMessageBox::warning(this, tr("Save Schedule"), tr("Could not save schedule: %1").arg(error));
+        return false;
+    }
+    is_schedule_saved = true;
+    return true;
 }
 
-void SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const BibleHistory &b)
+bool SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const BibleHistory &b)
 {
     q.prepare("INSERT INTO bible (scid,verseIds,caption,captionLong) VALUES(?,?,?,?)");
     q.addBindValue(scid);
     q.addBindValue(b.verseIds);
     q.addBindValue(b.caption);
     q.addBindValue(b.captionLong);
-    q.exec();
+    return q.exec();
 }
 
-void SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const Song &s)
+bool SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const Song &s)
 {
     q.prepare("INSERT INTO song (scid,songid,sbid,sbName,number,title,category,tune,wordsBy,musicBy,"
               "songText,notes,usePrivate,alignV,alignH,color,font,infoColor,infoFont,endingColor,"
@@ -2405,17 +2153,21 @@ void SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const Song &s)
     q.addBindValue(s.useBackground);
     q.addBindValue(pixToByte(s.background));
     q.addBindValue(s.backgroundName);
-    q.exec();
+    return q.exec();
 }
 
-void SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const SlideShow &s)
+bool SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const SlideShow &s)
 {
-    q.prepare("INSERT INTO slideshow (scid,ssid,name,info) VALUES (?,?,?,?)");
+    q.prepare("INSERT INTO slideshow (scid,ssid,name,info,useAuto,loop,slideTimer) VALUES (?,?,?,?,?,?,?)");
     q.addBindValue(scid);
     q.addBindValue(s.slideShowId);
     q.addBindValue(s.name);
     q.addBindValue(s.info);
-    q.exec();
+    q.addBindValue(s.useAutoNext);
+    q.addBindValue(s.loop);
+    q.addBindValue(s.slideTimer);
+    if (!q.exec())
+        return false;
 
     foreach(const SlideShowItem & si,s.slides)
     {
@@ -2428,21 +2180,23 @@ void SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const SlideShow 
         q.addBindValue(pixToByte(si.image));
         q.addBindValue(pixToByte(si.imageSmall));
         q.addBindValue(pixToByte(si.imagePreview));
-        q.exec();
+        if (!q.exec())
+            return false;
     }
+    return true;
 }
 
-void SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const VideoInfo &v)
+bool SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const VideoInfo &v)
 {
     q.prepare("INSERT INTO media (scid,name,path,aRatio) VALUES(?,?,?,?)");
     q.addBindValue(scid);
     q.addBindValue(v.fileName);
     q.addBindValue(v.filePath);
     q.addBindValue(v.aspectRatio);
-    q.exec();
+    return q.exec();
 }
 
-void SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const Announcement &a)
+bool SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const Announcement &a)
 {
     q.prepare("INSERT INTO announce (scid,aId,title,aText,usePrivate,useAuto,loop,slideTimer,font,"
                         "color,useBack,backImage,backPath,alignV,alignH) "
@@ -2463,57 +2217,56 @@ void SoftProjector::saveScheduleItemNew(QSqlQuery &q, int scid, const Announceme
     q.addBindValue(a.backgroundPath);
     q.addBindValue(a.alignmentV);
     q.addBindValue(a.alignmentH);
-    q.exec();
+    return q.exec();
 }
 
-void SoftProjector::saveScheduleUpdate(QSqlQuery &q)
+bool SoftProjector::saveScheduleUpdate(QSqlQuery &q)
 {
     for(int i(0);i < schedule.count();++i)
     {
         Schedule sc =  schedule.at(i);
         if(sc.scid == -1)   // Save new schedule item that was not saved yet
         {
-            q.exec(QString("INSERT INTO schedule (stype,name,sorder) VALUES('%1','%2',%3)")
-                   .arg(sc.stype).arg(sc.name).arg(i+1));
-            q.exec("SELECT seq FROM sqlite_sequence WHERE name = 'schedule'");
-            q.first();
-            sc.scid = q.value(0).toInt();
-            q.clear();
+            q.prepare("INSERT INTO schedule (stype,name,sorder) VALUES (?,?,?)");
+            q.addBindValue(sc.stype);
+            q.addBindValue(sc.name);
+            q.addBindValue(i+1);
+            if (!q.exec())
+                return false;
+            sc.scid = q.lastInsertId().toInt();
+            bool ok = false;
             if(sc.stype == "bible")
-                saveScheduleItemNew(q,sc.scid,sc.bible);
+                ok = saveScheduleItemNew(q,sc.scid,sc.bible);
             else if(sc.stype == "song")
-                saveScheduleItemNew(q,sc.scid,sc.song);
+                ok = saveScheduleItemNew(q,sc.scid,sc.song);
             else if(sc.stype == "slideshow")
-                saveScheduleItemNew(q,sc.scid,sc.slideshow);
+                ok = saveScheduleItemNew(q,sc.scid,sc.slideshow);
             else if(sc.stype == "media")
-                saveScheduleItemNew(q,sc.scid,sc.media);
+                ok = saveScheduleItemNew(q,sc.scid,sc.media);
             else if(sc.stype == "announce")
-                saveScheduleItemNew(q,sc.scid,sc.announce);
+                ok = saveScheduleItemNew(q,sc.scid,sc.announce);
+            if (!ok)
+                return false;
             schedule.replace(i,sc);
         }
         else    // Update existing schedule item
         {
-            q.exec(QString("UPDATE schedule SET sorder = %1 WHERE id = %2").arg(i+1).arg(sc.scid));
-            //if(sc.stype == "bible")
-            //    saveScheduleItemUpdate(q,sc.scid,sc.bible);
-            //else if(sc.stype == "song")
-            //    saveScheduleItemUpdate(q,sc.scid,sc.song);
-            //else if(sc.stype == "slideshow")
-            //    saveScheduleItemUpdate(q,sc.scid,sc.slideshow);
-            //else if(sc.stype == "media")
-            //    saveScheduleItemUpdate(q,sc.scid,sc.media);
-            //else if(sc.stype == "announce")
-            //    saveScheduleItemUpdate(q,sc.scid,sc.announce);
+            q.prepare("UPDATE schedule SET sorder = ? WHERE id = ?");
+            q.addBindValue(i+1);
+            q.addBindValue(sc.scid);
+            if (!q.exec())
+                return false;
         }
     }
 
-    // Delete any shcedule items from file that have removed from schedule
-    q.exec("SELECT id,stype FROM schedule");
-    QSqlQuery sq = q;
+    // Delete items removed from the schedule, including when it is now empty.
+    if (!q.exec("SELECT id,stype FROM schedule"))
+        return false;
+    QSqlQuery sq(QSqlDatabase::database("spsc"));
     while(q.next())
     {
         int scid = q.value(0).toInt();
-        bool toDelete = false;
+        bool toDelete = true;
         QString stype = q.value(1).toString();
         foreach(const Schedule &s,schedule)
         {
@@ -2522,65 +2275,41 @@ void SoftProjector::saveScheduleUpdate(QSqlQuery &q)
                 toDelete = false;
                 break;
             }
-            else
-                toDelete = true;
         }
 
         if(toDelete)
         {
-            sq.exec("DELETE FROM schedule WHERE id = " + QString::number(scid));
-            sq.exec("DELETE FROM " + stype + " WHERE scid = " + QString::number(scid));
-            if(stype == "slideshow")
-                sq.exec("DELETE FROM slides WHERE scid = " + QString::number(scid));
+            // Table names come from our own schedule types, not from SQL input.
+            if (stype != "bible" && stype != "song" && stype != "slideshow" &&
+                stype != "media" && stype != "announce")
+                return false;
+            if (!sq.exec("DELETE FROM schedule WHERE id = " + QString::number(scid)) ||
+                !sq.exec("DELETE FROM " + stype + " WHERE scid = " + QString::number(scid)) ||
+                (stype == "slideshow" && !sq.exec("DELETE FROM slides WHERE scid = " + QString::number(scid))))
+                return false;
         }
     }
+    return true;
 }
 
-void SoftProjector::saveScheduleItemUpdate(QSqlQuery &q, int scid, const BibleHistory &b)
-{
-
-}
-
-void SoftProjector::saveScheduleItemUpdate(QSqlQuery &q, int scid, const Song &s)
-{
-
-}
-
-void SoftProjector::saveScheduleItemUpdate(QSqlQuery &q, int scid, const SlideShow &s)
-{
-
-}
-
-void SoftProjector::saveScheduleItemUpdate(QSqlQuery &q, int scid, const VideoInfo &v)
-{
-
-}
-
-void SoftProjector::saveScheduleItemUpdate(QSqlQuery &q, int scid, const Announcement &a)
-{
-
-}
-
-void SoftProjector::openSchedule()
+bool SoftProjector::openSchedule(const QString &path)
 {
     QProgressDialog progress;
     progress.setMaximum(0);
     progress.setLabelText(tr("Opening schedule file..."));
     progress.show();
+    bool loaded = false;
     {
         QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE","spsc");
-        db.setDatabaseName(schedule_file_path);
+        db.setDatabaseName(path);
         if(db.open())
         {
             QSqlQuery sq(db);
-            sq.exec("PRAGMA user_version");
-            sq.first();
-            int scVer = sq.value(0).toInt();
-            if(scVer == 2)
+            const int scVer = sq.exec("PRAGMA user_version") && sq.first() ? sq.value(0).toInt() : -1;
+            if(scVer == 2 && sq.exec("SELECT id, stype, name FROM schedule ORDER BY sorder"))
             {
                 schedule.clear();
-                sq.exec("SELECT id, stype, name FROM schedule ORDER BY sorder");
-                QSqlQuery sqsc = sq;
+                QSqlQuery sqsc(db);
                 while(sq.next())
                 {
                     int scid = sq.value(0).toInt();
@@ -2634,6 +2363,7 @@ void SoftProjector::openSchedule()
                     }
                 }
                 reloadShceduleList();
+                loaded = true;
             }
             else
             {
@@ -2644,13 +2374,15 @@ void SoftProjector::openSchedule()
                 mb.setIcon(QMessageBox::Information);
                 mb.setStandardButtons(QMessageBox::Ok);
                 mb.exec();
-                schedule_file_path.clear();
-                updateWindowText();
             }
         }
+        else
+            QMessageBox::warning(this, tr("Open Schedule"), db.lastError().text());
+        db.close();
     }
     QSqlDatabase::removeDatabase("spsc");
     progress.close();
+    return loaded;
 }
 
 void SoftProjector::openScheduleItem(QSqlQuery &q, const int scid, BibleHistory &b)
@@ -2659,7 +2391,7 @@ void SoftProjector::openScheduleItem(QSqlQuery &q, const int scid, BibleHistory 
     q.first();
     b.verseIds = q.value(0).toString();
     b.caption = q.value(1).toString();
-    b.caption = q.value(2).toString();
+    b.captionLong = q.value(2).toString();
 }
 
 void SoftProjector::openScheduleItem(QSqlQuery &q, const int scid, Song &s)
@@ -2699,6 +2431,15 @@ void SoftProjector::openScheduleItem(QSqlQuery &q, const int scid, SlideShow &s)
     s.slideShowId = q.value(0).toInt();
     s.name = q.value(1).toString();
     s.info = q.value(2).toString();
+
+    // Schedules saved before Beta 3 have no timing columns; keep the defaults for those.
+    if (q.exec("SELECT useAuto, loop, slideTimer FROM slideshow WHERE scid = " + QString::number(scid)) && q.first())
+    {
+        s.useAutoNext = q.value(0).toBool();
+        s.loop = q.value(1).toBool();
+        if (!q.value(2).isNull())
+            s.slideTimer = q.value(2).toInt();
+    }
 
     q.exec("SELECT sid, name, path, porder, image, imageSmall, imagePreview FROM slides WHERE scid = " + QString::number(scid));
     while(q.next())

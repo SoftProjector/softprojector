@@ -63,6 +63,7 @@ public slots:
     void stopVideo();
     void setVideoVolume(int level);
     void setVideoMuted(bool muted);
+    void setVideoLoop(bool loop);
     void setVideoPosition(qint64 position);
 
     void positionControls(DisplayControlsSettings & dSettings);
@@ -82,7 +83,7 @@ private slots:
 
     void videoPositionChanged(int position);
     void videoDurationChanged(int duration);
-    void videoPlaybackStateChanged(int state);
+    void forwardPlaybackState(int state);
     void playbackStopped();
 
 signals:

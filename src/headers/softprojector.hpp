@@ -40,6 +40,7 @@
 #include "videoinfo.hpp"
 #include "slideshoweditor.hpp"
 #include "schedule.hpp"
+#include "streamoutput.hpp"
 
 class QActionGroup;
 
@@ -69,10 +70,8 @@ public:
     AnnounceWidget *announceWidget;
     ManageDataDialog *manageDialog;
     EditWidget *editWidget;
-    ProjectorDisplayScreen *pds1;
-    ProjectorDisplayScreen *pds2;
-    ProjectorDisplayScreen *pds3;
-    ProjectorDisplayScreen *pds4;
+    ProjectorDisplayScreen *pds[4];
+    StreamOutput streamOutput;
     PictureWidget *pictureWidget;
     MediaWidget *mediaPlayer;
     MediaControl *mediaControls;
@@ -89,9 +88,8 @@ public:
     SoftProjector *softProjector;
 
 public slots:
-    void updateSetting(GeneralSettings &g,Theme &t, SlideShowSettings &ssets,
-                       BibleVersionSettings &bsets, BibleVersionSettings &bsets2,
-                       BibleVersionSettings &bsets3, BibleVersionSettings &bsets4);
+    void updateSetting(GeneralSettings &g, Theme &t, SlideShowSettings &ssets,
+                       BibleVersionSettings bsets[4]);
     void saveSettings();
     void positionDisplayWindow();
     void updateScreen();
@@ -101,6 +99,8 @@ public slots:
     void setAppDataDir(QDir d){appDataDir = d;}
 
 private:
+    bool outputsStopped = false;
+    void shutdownOutputs();
     Ui::SoftProjectorClass *ui;
     SettingsDialog *settingsDialog;
     HelpDialog *helpDialog;
@@ -113,12 +113,10 @@ private:
     //For saving and opening schedule files
     //QString project_file_path;
     QString schedule_file_path;
-    bool is_schedule_saved;
+    bool is_schedule_saved = true;
     QString cur_locale;
     bool isSingleScreen;
-    bool hasDisplayScreen2;
-    bool hasDisplayScreen3;
-    bool hasDisplayScreen4;
+    bool hasDisplayScreen[4];
 
     // shortcuts
     QShortcut *shpgUP;
@@ -128,6 +126,13 @@ private:
 
     // Pictures
     QList<SlideShowItem> pictureShowList;
+
+    // Timed slides for slideshows and announcements
+    QTimer *slideTimer;
+    bool slideAutoNext = false;
+    int slideSeconds = 10;
+    bool slideLoop = false;
+    void restartSlideTimer();
 
     // video items
 //    Phonon::SeekSlider *playerSlider;
@@ -158,6 +163,7 @@ private slots:
     void showAnnounce(int currentRow);
     void showPicture(int currentRow);
     void showVideo();
+    void applyStreamSettings(const StreamSettings &settings);
 
     void retranslateUis();
     void createLanguageActions();
@@ -188,12 +194,15 @@ private slots:
     void setSongList(Song song, int row);
     void setAnnounceText(Announcement announce, int row);
     void setChapterList(QStringList chapter_list, QString caption, QItemSelection selectedItems);
-    void setPictureList(QList<SlideShowItem> &image_list, int row, QString name);
+    void setPictureList(SlideShow &show, int row);
+    void setSlideTiming(bool useAutoNext, int seconds, bool loop);
+    void advanceTimedSlide();
     void setVideo(VideoInfo &video);
     void playVideo();
     void pauseVideo();
     void stopVideo();
     void setVideoPosition(qint64 position);
+    void setVideoLoop(bool loop);
     void videoStopped();
 
     void on_listShow_itemSelectionChanged();
@@ -225,20 +234,15 @@ private slots:
     void on_actionSaveSchedule_triggered();
     void on_actionSaveScheduleAs_triggered();
     void on_actionCloseSchedule_triggered();
-    void openSchedule();
-    void saveSchedule(bool overWrite);
-    void saveScheduleNew(QSqlQuery &q);
-    void saveScheduleItemNew(QSqlQuery &q, int scid, const BibleHistory &b);
-    void saveScheduleItemNew(QSqlQuery &q, int scid, const Song &s);
-    void saveScheduleItemNew(QSqlQuery &q, int scid, const SlideShow &s);
-    void saveScheduleItemNew(QSqlQuery &q, int scid, const VideoInfo &v);
-    void saveScheduleItemNew(QSqlQuery &q, int scid, const Announcement &a);
-    void saveScheduleUpdate(QSqlQuery &q);
-    void saveScheduleItemUpdate(QSqlQuery &q, int scid, const BibleHistory &b);
-    void saveScheduleItemUpdate(QSqlQuery &q, int scid, const Song &s);
-    void saveScheduleItemUpdate(QSqlQuery &q, int scid, const SlideShow &s);
-    void saveScheduleItemUpdate(QSqlQuery &q, int scid, const VideoInfo &v);
-    void saveScheduleItemUpdate(QSqlQuery &q, int scid, const Announcement &a);
+    bool confirmSaveSchedule(const QString &question);
+    bool openSchedule(const QString &path);
+    bool saveSchedule(const QString &path);
+    bool saveScheduleItemNew(QSqlQuery &q, int scid, const BibleHistory &b);
+    bool saveScheduleItemNew(QSqlQuery &q, int scid, const Song &s);
+    bool saveScheduleItemNew(QSqlQuery &q, int scid, const SlideShow &s);
+    bool saveScheduleItemNew(QSqlQuery &q, int scid, const VideoInfo &v);
+    bool saveScheduleItemNew(QSqlQuery &q, int scid, const Announcement &a);
+    bool saveScheduleUpdate(QSqlQuery &q);
     void openScheduleItem(QSqlQuery &q, const int scid, BibleHistory &b);
     void openScheduleItem(QSqlQuery &q, const int scid, Song &s);
     void openScheduleItem(QSqlQuery &q, const int scid, SlideShow &s);

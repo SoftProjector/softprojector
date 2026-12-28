@@ -24,6 +24,7 @@ ImageGenerator::ImageGenerator()
 {
     m_type = 0;
     m_shadow = m_blurShadow = false;
+    m_bibleAddBKColorToText = m_songAddBKColorToText = m_announcementAddBKColorToText = false;
     m_shadowOffset = 3;
     m_blurRadius = 5;
     m_screenSize = QSize(1280,960);
@@ -129,11 +130,13 @@ QPixmap ImageGenerator::renderText()
 {
     QPixmap textMap(m_screenSize), shadowMap(m_screenSize), outMap(m_screenSize);
     //fill with transparent background
-    if(m_bibleAddBKColorToText == 1 || m_songAddBKColorToText == 1 || m_announcementAddBKColorToText == 1)
+    if((m_type == 1 && m_bibleAddBKColorToText) ||
+       (m_type == 2 && m_songAddBKColorToText) ||
+       (m_type == 3 && m_announcementAddBKColorToText))
     {  
-        if(m_announcementAddBKColorToText == 1) textMap.fill(m_announcementTextGenBKColor);
-        if(m_songAddBKColorToText == 1) textMap.fill(m_songTextGenBKColor);
-        if(m_bibleAddBKColorToText == 1) textMap.fill(m_bibleTextGenBKColor);
+        if(m_type == 3) textMap.fill(m_announcementTextGenBKColor);
+        if(m_type == 2) textMap.fill(m_songTextGenBKColor);
+        if(m_type == 1) textMap.fill(m_bibleTextGenBKColor);
     } else {
         textMap.fill(QColor(0,0,0,0));
     }
@@ -312,7 +315,8 @@ void ImageGenerator::drawBibleText(QPainter *painter, bool isShadow)
                                     tflags,cflags,top,left,w,maxh);
 
                 // Make sure that all fits into the screen
-                exit1 = ((trect1.height()+crect1.height())<=maxh);
+                exit1 = (trect1.height()+crect1.height()<=maxh &&
+                         trect1.width()<=w && crect1.width()<=w);
             }
             else
             {
@@ -327,7 +331,8 @@ void ImageGenerator::drawBibleText(QPainter *painter, bool isShadow)
                                     tflags,cflags,top2,left,w,maxh);
 
                 // Make sure that all fits into the screen
-                exit2 = ((trect2.height()+crect2.height())<=maxh);
+                exit2 = (trect2.height()+crect2.height()<=maxh &&
+                         trect2.width()<=w && crect2.width()<=w);
             }
             else
             {
@@ -342,7 +347,8 @@ void ImageGenerator::drawBibleText(QPainter *painter, bool isShadow)
                                     tflags,cflags,top3,left,w,maxh);
 
                 // Make sure that all fits into the screen
-                exit3 = ((trect3.height()+crect3.height())<=maxh);
+                exit3 = (trect3.height()+crect3.height()<=maxh &&
+                         trect3.width()<=w && crect3.width()<=w);
             }
             else
             {
@@ -351,6 +357,8 @@ void ImageGenerator::drawBibleText(QPainter *painter, bool isShadow)
 
             if(!(exit1 && exit2 && exit3)) // The current font is too large, decrease and try again:
             {
+                // ponytail: Impossible regions clip at 1 pt; paginate if tiny regions matter.
+                if (m_bSets.textFont.pointSize() <= 1) break;
                 int current_size = m_bSets.textFont.pointSize();
                 int curCap_size = m_bSets.captionFont.pointSize();
                 current_size--;
@@ -463,36 +471,14 @@ void ImageGenerator::drawSongText(QPainter *painter, bool isShadow)
     // sure that the output rect is narrower than <width> and shorter than <height>.
 
     QString main_text = m_stanza.stanza;
-    QString caption_str;
-    QString song_ending = " ";
-
-    //QStringList lines_list = song_list.at(current_song_verse).split("\n");
-    QString song_num_str = QString::number(m_stanza.number);
-    QString song_key_str = m_stanza.tune;
-
-    // Check whether to display song numbers
+    const QString caption_str = m_sSets.showStanzaTitle ? m_stanza.stanzaTitle.trimmed() : QString();
+    QString song_ending;
+    QString song_num_str = m_sSets.showSongKey ? m_stanza.tune.trimmed() : QString();
     if (m_sSets.showSongNumber)
-        song_num_str = song_num_str;
-    else
-        song_num_str = " ";
-
-    // Check whether to display song key
-    if (m_sSets.showSongKey)
-        song_num_str = song_key_str + "  " + song_num_str;
-    else
-        song_num_str = song_num_str;
-
-    // Check wheter to display stanza tiles
-    if (m_sSets.showStanzaTitle)
-        caption_str = m_stanza.stanzaTitle;
-    else
-        caption_str = " ";
-
-    // If No cation,number or tune, give the space to song text
-    if(!m_sSets.showSongNumber && !m_sSets.showSongKey && !m_sSets.showStanzaTitle)
     {
-        song_num_str.clear();
-        caption_str.clear();
+        if (!song_num_str.isEmpty())
+            song_num_str += "  ";
+        song_num_str += QString::number(m_stanza.number);
     }
 
     // Prepare Song ending string
@@ -533,10 +519,6 @@ void ImageGenerator::drawSongText(QPainter *painter, bool isShadow)
     }
 
     int width, height;
-    // if not to show song ending, return its space to main text
-    if(!m_sSets.showSongEnding)
-        song_ending.clear();
-
     // Margins:
     int left = 30;
     int top = 20;
@@ -580,14 +562,15 @@ void ImageGenerator::drawSongText(QPainter *painter, bool isShadow)
         // Prepare Caption
         painter->setFont(m_sSets.infoFont);
         caption_rect = boundRectOrDrawText(painter, false, left, top, width, height, Qt::AlignLeft | Qt::AlignTop, caption_str);
-        caph = caption_rect.height();
+        num_rect = boundRectOrDrawText(painter, false, left, top, width, height, Qt::AlignRight | Qt::AlignTop, song_num_str);
+        caph = qMax(caption_rect.height(), num_rect.height());
 
         // Prepare Ending
         painter->setFont(m_sSets.endingFont);
         ending_rect = boundRectOrDrawText(painter, false, left, top, width, height, Qt::AlignHCenter | Qt::AlignTop, song_ending);
 
         // Decrease song ending font size so that it would fit in the screen width
-        while(ending_rect.width()> width)
+        while(ending_rect.width()> width && m_sSets.endingFont.pointSize()>1)
         {
             m_sSets.endingFont.setPointSize(m_sSets.endingFont.pointSize()-1);
             painter->setFont(m_sSets.endingFont);
@@ -604,7 +587,7 @@ void ImageGenerator::drawSongText(QPainter *painter, bool isShadow)
         totalh = caph+endh+mainh;
 
         // Decrease song text to fit the screen
-        while(mainw > width || totalh > height)
+        while((mainw > width || totalh > height) && main_font.pointSize()>1)
         {
             main_font.setPointSize(main_font.pointSize() - 1);
             painter->setFont(main_font);
@@ -628,7 +611,7 @@ void ImageGenerator::drawSongText(QPainter *painter, bool isShadow)
             totalh = caph+endh+mainh;
 
             // Decrease song text to fit the screen
-            while(mainw > width || totalh > height)
+            while((mainw > width || totalh > height) && main_font.pointSize()>1)
             {
                 main_font.setPointSize(main_font.pointSize() - 1);
                 painter->setFont(main_font);
@@ -641,6 +624,7 @@ void ImageGenerator::drawSongText(QPainter *painter, bool isShadow)
         m_sSets.textFont = main_font;
         m_isTextPrepared = true;
         m_sdSets.cRect = caption_rect;
+        m_sdSets.nRect = num_rect;
         m_sdSets.tRect = main_rect;
         m_sdSets.eRect = ending_rect;
         m_sdSets.tFlags = main_flags;
@@ -651,14 +635,14 @@ void ImageGenerator::drawSongText(QPainter *painter, bool isShadow)
     caption_rect = m_sdSets.cRect;
     main_rect = m_sdSets.tRect;
     ending_rect = m_sdSets.eRect;
-    caph = m_sdSets.cRect.height();
+    caph = qMax(m_sdSets.cRect.height(), m_sdSets.nRect.height());
     endh = m_sdSets.eRect.height();
     main_flags = m_sdSets.tFlags;
     mainh = height-caph-endh;
 
     if(m_songAddBKColorToText == 1)
     {
-        int fillheight = main_rect.height()+caption_rect.height();
+        int fillheight = main_rect.height()+caph;
         painter->fillRect(QRect(0, top+height-fillheight-left, width+(left*2), top+height), QBrush(m_songTextRecBKColor, Qt::SolidPattern));
     }
     if(m_sSets.infoAling == 0 && m_sSets.endingPosition == 0)
@@ -675,7 +659,7 @@ void ImageGenerator::drawSongText(QPainter *painter, bool isShadow)
             painter->setPen(m_sSets.textShadowColor);
         else
             painter->setPen(m_sSets.textColor);
-        main_rect = boundRectOrDrawText(painter, true, left, caption_rect.bottom(), width, mainh, main_flags, main_text);
+        main_rect = boundRectOrDrawText(painter, true, left, top+caph, width, mainh, main_flags, main_text);
         painter->setFont(m_sSets.endingFont);
         if(isShadow)
             painter->setPen(m_sSets.endingShadowColor);
@@ -703,7 +687,7 @@ void ImageGenerator::drawSongText(QPainter *painter, bool isShadow)
             painter->setPen(m_sSets.textShadowColor);
         else
             painter->setPen(m_sSets.textColor);
-        main_rect = boundRectOrDrawText(painter, true, left, caption_rect.bottom(), width, mainh, main_flags, main_text);
+        main_rect = boundRectOrDrawText(painter, true, left, top+caph, width, mainh, main_flags, main_text);
     }
     else if(m_sSets.infoAling == 1 && m_sSets.endingPosition == 0)
     {
@@ -790,6 +774,7 @@ void ImageGenerator::drawAnnounceText(QPainter *painter, bool isShadow)
             exit = ( rect.width() <= w && rect.height() <= h );
             if( !exit )
             {
+                if (font.pointSize() <= 1) break;
                 font.setPointSize( font.pointSize()-1 );
                 painter->setFont(font);
             }
@@ -809,6 +794,7 @@ void ImageGenerator::drawAnnounceText(QPainter *painter, bool isShadow)
                 exit = ( rect.width() <= w && rect.height() <= h );
                 if( !exit )
                 {
+                    if (font.pointSize() <= 1) break;
                     font.setPointSize( font.pointSize()-1 );
                     painter->setFont(font);
                 }

@@ -22,6 +22,7 @@
 
 #include <QtWidgets>
 #include <QMediaPlayer>
+#include <QAudioOutput>
 #include <QtSql>
 //#include <phonon>
 //#include <phonon/MediaObject>
@@ -58,6 +59,7 @@ protected:
     void changeEvent(QEvent *e);
 
 signals:
+    void loopChanged(bool loop);
     void toProjector(VideoInfo &vid);
 
 private slots:
@@ -87,6 +89,7 @@ private:
     QIcon unmuteIcon;
 
     QMediaPlayer *player;
+    QAudioOutput *audioOutput;
     VideoPlayerWidget *videoWidget;
     MediaControl *mediaControls;
 
@@ -99,6 +102,7 @@ private:
     QUrl currentMediaUrl;
 
     bool isReadyToPlay;
+    bool schedulePlaybackPending = false;
 };
 
 #endif // MEDIAWIDGET_HPP
